@@ -3,7 +3,7 @@ import ast
 import itertools
 import operator
 import re
-from urllib.parse import urlparse, parse_qsl
+from urllib.parse import urlparse, parse_qsl, unquote, unquote_plus, urlsplit, urlunsplit
 import os.path
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -14,7 +14,7 @@ from io import StringIO
 from jsonpath_ng import parse as jsonpath_parse
 import requests
 from optics_framework.common.config_handler import ConfigHandler
-from optics_framework.common.logging_config import internal_logger, execution_logger, register_secret
+from optics_framework.common.logging_config import SENSITIVE_PREFIX, internal_logger, execution_logger, register_secret, mask_secrets, is_secret_entry, is_secret_name, mask_secret_values
 from optics_framework.common.session_manager import Session
 from optics_framework.common.models import ApiData, ElementData
 from optics_framework.common.caller_policy import refuse_server_read
@@ -250,14 +250,14 @@ class FlowControl:
             (e.g. ``"${user}", "a|b|c"``) to iterate one value per run.
         :return: One result list per iteration.
         """
-        internal_logger.debug(f"[RUN_LOOP] Called with target={target}, args={args}")
+        internal_logger.debug(f"[RUN_LOOP] Called with target={target}, arg_count={len(args)}")
         self._ensure_session()
         if self.session is None:
             raise OpticsError(Code.E0702, message=NO_SESSION_PRESENT)
         if len(args) == 1:
             internal_logger.debug(f"[RUN_LOOP] Looping by count: {args[0]}")
             return self._loop_by_count(target, self._resolve_param(args[0]))
-        internal_logger.debug(f"[RUN_LOOP] Looping with variables: {args}")
+        internal_logger.debug(f"[RUN_LOOP] Looping with {len(args) // 2} variable-iterable pair(s)")
         return self._loop_with_variables(target, args)
 
     def _loop_by_count(self, target: str, count_str: str) -> List[Any]:
@@ -283,14 +283,14 @@ class FlowControl:
 
     def _loop_with_variables(self, target: str, args: Tuple[str, ...]) -> List[Any]:
         """Runs a loop with variable-iterable pairs."""
-        internal_logger.debug(f"[_LOOP_WITH_VARIABLES] target={target}, args={args}")
+        internal_logger.debug(f"[_LOOP_WITH_VARIABLES] target={target}, pair_count={len(args) // 2}")
         if len(args) % 2 != 0:
-            internal_logger.error(f"[_LOOP_WITH_VARIABLES] Uneven number of arguments for variable-iterable pairs: {args}")
+            internal_logger.error(f"[_LOOP_WITH_VARIABLES] Uneven number of arguments ({len(args)}) for variable-iterable pairs.")
             raise OpticsError(Code.E0403, message="Expected an even number of arguments for variable-iterable pairs.")
 
         variables = args[0::2]
         iterables = args[1::2]
-        internal_logger.debug(f"[_LOOP_WITH_VARIABLES] variables={variables}, iterables={iterables}")
+        internal_logger.debug(f"[_LOOP_WITH_VARIABLES] variables={variables}")
         var_names, parsed_iterables = self._parse_variable_iterable_pairs(variables, iterables)
         min_length = min(len(lst) for lst in parsed_iterables)
         internal_logger.debug(f"[_LOOP_WITH_VARIABLES] min_length={min_length}, var_names={var_names}")
@@ -303,7 +303,8 @@ class FlowControl:
             internal_logger.debug(f"[_LOOP_WITH_VARIABLES] Iteration {i + 1} of {min_length}")
             for var_name, iterable_values in zip(var_names, parsed_iterables):
                 value = iterable_values[i]
-                internal_logger.debug(f"[_LOOP_WITH_VARIABLES] Setting {var_name} = {value}")
+                register_secret(runner_elements.secrets, var_name, value)
+                internal_logger.debug(f"[_LOOP_WITH_VARIABLES] Setting {var_name} = [REDACTED]")
                 runner_elements.remove_element(var_name)
                 runner_elements.add_element(var_name, value)
             internal_logger.debug(f"[_LOOP_WITH_VARIABLES] Executing target '{target}'")
@@ -484,7 +485,9 @@ class FlowControl:
             return self._module_succeeds(actual_cond) != invert
         try:
             resolved_cond, values = self._resolve_condition(actual_cond)
-            internal_logger.debug(f"[_is_condition_true] Evaluating {resolved_cond} with {values}")
+            internal_logger.debug(
+                f"[_is_condition_true] Evaluating {resolved_cond} with {len(values)} variable(s) ({list(values.keys())})."
+            )
             return bool(self._safe_eval(resolved_cond, values)) != invert
         except Exception as e:
             if isinstance(e, OpticsError) and e.code is Code.E0406:
@@ -546,7 +549,10 @@ class FlowControl:
         :returns: The stored value as a list (or list of lists for multi-row results). Also writes into
             `session.elements` under the name derived from `input_element`.
         """
-        internal_logger.debug(f"[READ_DATA] Called with input_element={input_element}, file_path={file_path}, query={query}")
+        internal_logger.debug(
+            f"[READ_DATA] Called with input_element={input_element}, "
+            f"file_path={file_path if isinstance(file_path, str) else '<list>'}, query={query}"
+        )
         self._ensure_session()
         if self.session is None:
             raise ValueError(NO_SESSION_PRESENT)
@@ -577,7 +583,10 @@ class FlowControl:
         """Loads data into a DataFrame from list, file, or environment variable."""
         if isinstance(file_path, list):
             data = file_path
-            internal_logger.debug(f"[READ_DATA] Loading data from list, first row as headers: {data[0] if data and isinstance(data[0], list) else data}")
+            internal_logger.debug(
+                f"[READ_DATA] Loading data from list ({len(data)} rows), "
+                f"headers={data[0] if data and isinstance(data[0], list) else '<rows>'}"
+            )
             if not data or not isinstance(data, list) or not data[0]:
                 return pd.DataFrame(), None
             return pd.DataFrame(data[1:], columns=data[0]), None
@@ -604,7 +613,7 @@ class FlowControl:
         if looks_like_json:
             try:
                 json_data = json.loads(env_data, parse_int=str, parse_float=str)
-                internal_logger.debug(f"[READ_DATA] Parsed environment variable as JSON: {json_data}")
+                internal_logger.debug("[READ_DATA] Parsed environment variable as JSON.")
                 # If the parsed JSON is a scalar (not list/dict), return as string
                 if not isinstance(json_data, (list, dict)):
                     return pd.DataFrame(), str(json_data)
@@ -716,13 +725,13 @@ class FlowControl:
             parts = [p.strip() for p in query.split(';') if p.strip()]
             for part in parts:
                 resolved_part = self._resolve_query_vars(part)
-                internal_logger.debug(f"[READ_DATA] Resolved query part: {resolved_part}")
+                internal_logger.debug("[READ_DATA] Resolved query part.")
                 if resolved_part.startswith('select='):
                     select_cols = [c.strip() for c in resolved_part[7:].split(',') if c.strip()]
                     internal_logger.debug(f"[READ_DATA] Selected columns: {select_cols}")
                 else:
                     filter_expr = resolved_part if filter_expr is None else f"{filter_expr} and {resolved_part}"
-                    internal_logger.debug(f"[READ_DATA] Filter expression: {filter_expr}")
+                    internal_logger.debug("[READ_DATA] Added filter expression.")
         return select_cols, filter_expr
 
     def _resolve_query_vars(self, q):
@@ -730,7 +739,7 @@ class FlowControl:
         def replacer(ref: utils.VarRef) -> str:
             var_name = ref.name.strip()
             value = runner_elements.get_first(var_name)
-            internal_logger.debug(f"[READ_DATA] Resolving variable in query: {var_name} -> {value}")
+            internal_logger.debug(f"[READ_DATA] Resolving variable in query: {var_name}")
             if value is None:
                 raise OpticsError(Code.E0702, message=f"Variable '{var_name}' not found in elements for query resolution.")
             if not isinstance(value, str):
@@ -743,7 +752,7 @@ class FlowControl:
     def _apply_filter(self, df, filter_expr, query):
         if filter_expr:
             df = expression.filter_rows(df, filter_expr)
-            internal_logger.debug(f"[READ_DATA] Applied filter expression: {filter_expr}")
+            internal_logger.debug("[READ_DATA] Applied filter expression.")
         if df is not None and df.empty and query:
             internal_logger.error(f"[READ_DATA] No data found matching the query/filter: '{query}'")
             raise OpticsError(Code.E0403, message=f"No data found matching the query/filter: '{query}'")
@@ -761,7 +770,7 @@ class FlowControl:
 
     def _format_result(self, df):
         result = df.values.tolist()
-        internal_logger.debug(f"[READ_DATA] Resulting data: {result}")
+        internal_logger.debug(f"[READ_DATA] Formatted {len(result)} row(s).")
         if len(result) == 1:
             data = result[0]
         else:
@@ -772,23 +781,28 @@ class FlowControl:
             return str(val)
         return to_str(data)
 
+    def _register_nested_secrets(self, secrets: set[str], elem_name: str, value: Any) -> None:
+        """Register scalar or list values for ``elem_name`` without changing global secret-length rules."""
+        if isinstance(value, list):
+            for item in value:
+                self._register_nested_secrets(secrets, elem_name, item)
+        else:
+            register_secret(secrets, elem_name, value)
+
     def _store_result(self, elem_name, data_str):
         runner_elements = self.session.elements
+        if isinstance(data_str, list):
+            store_value = ','.join(str(item) for item in data_str)
+        else:
+            store_value = data_str
         if isinstance(runner_elements, ElementData):
-            if isinstance(data_str, list):
-                store_value = ','.join(data_str)
-            else:
-                store_value = data_str
+            self._register_nested_secrets(runner_elements.secrets, elem_name, data_str)
             register_secret(runner_elements.secrets, elem_name, store_value)
-            internal_logger.debug(f"[READ_DATA] Storing value under element '{elem_name}': {store_value}")
+            internal_logger.debug(f"[READ_DATA] Storing value under element '{elem_name}': [REDACTED]")
             runner_elements.remove_element(elem_name)
             runner_elements.add_element(elem_name, store_value)
         else:
             internal_logger.warning("[READ_DATA] Cannot store value: session.elements is not an ElementData instance.")
-            if isinstance(data_str, list):
-                store_value = ','.join(data_str)
-            else:
-                store_value = data_str
         return [store_value] if not isinstance(data_str, list) else data_str
 
     def _load_data_with_query(self, file_path: str | List[Any], query: str) -> List[Any]:
@@ -1032,6 +1046,24 @@ class FlowControl:
         self._get_or_create_session_elements().store(var_name, result)
         return result
 
+    _REDACTED_NON_JSON_STR = "[REDACTED: non-JSON string content]"
+    _SENSITIVE_HEADER_NAMES = frozenset({"cookie", "authorization", "www-authenticate"})
+    _URL_HEADER_NAMES = frozenset({
+        "location",
+        "content-location",
+        "referer",
+        "referrer",
+        "origin",
+        "link",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-forwarded-url",
+        "x-forwarded-uri",
+        "redirect-uri",
+        "redirect_uri",
+    })
+    _URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+")
+
     def invoke_api(self, api_identifier: str) -> dict[str, Any]:
         """Invokes an API call based on a definition from the session's API data.
 
@@ -1050,7 +1082,10 @@ class FlowControl:
         internal_logger.debug(f"[INVOKE_API] Retrieved API definition: {api_name}")
 
         url, headers, body = self._prepare_request_details(collection, api_def)
-        internal_logger.debug(f"[INVOKE_API] Prepared request details: url={url}, headers={headers}, body={body}, method={api_def.request.method}")
+        masked_debug_url = self._mask_url(url)
+        masked_debug_headers = {k: self._mask_header_value(k, v) for k, v in headers.items()}
+        masked_debug_body, _ = self._mask_request_body(body)
+        internal_logger.debug(f"[INVOKE_API] Prepared request details: url={masked_debug_url}, headers={masked_debug_headers}, body={masked_debug_body}, method={api_def.request.method}")
         response = self._execute_request(url, headers, body, api_def.request.method)
         internal_logger.debug(f"[INVOKE_API] Received response: status_code={response.status_code}")
         self._process_response(response, api_def)
@@ -1125,6 +1160,7 @@ class FlowControl:
     self, url: str, headers: dict, body: Optional[Any], method: str
     ) -> requests.Response:
         """Executes the HTTP request and returns the response."""
+        exc_to_raise: Optional[OpticsError] = None
         try:
             config_handler = self.config_handler
             execution_output_path = config_handler.config.execution_output_path
@@ -1160,19 +1196,283 @@ class FlowControl:
 
             return response
         except requests.RequestException as e:
-            internal_logger.error(f"API request to {url} failed: {e}")
-            raise OpticsError(Code.E0401, message=f"API request to {url} failed: {plain(e)}", cause=e)
+            masked_error_url = self._mask_url(url)
+            sanitized_cause = self._sanitize_request_exception(e, url, masked_error_url)
+            masked_err = self._mask_error_text(str(e), url, masked_error_url)
+            masked_plain = plain(sanitized_cause)
+            internal_logger.error(f"API request to {masked_error_url} failed: {masked_err}")
+            exc_to_raise = OpticsError(
+                Code.E0401,
+                message=f"API request to {masked_error_url} failed: {masked_plain}",
+                cause=sanitized_cause,
+            )
+        raise exc_to_raise
+
+    @staticmethod
+    def _decode_passes(text: str, decoder: Callable[[str], str], max_passes: int = 3) -> str:
+        """Apply ``decoder`` up to ``max_passes`` times, stopping once stable."""
+        current = text
+        for _ in range(max_passes):
+            decoded = decoder(current)
+            if decoded == current:
+                break
+            current = decoded
+        return current
+
+    @staticmethod
+    def _apply_decoder_mask(text: str, decoder: Callable[[str], str], max_passes: int = 3) -> tuple[str, bool]:
+        """Iteratively decode and mask secrets so mixed encoding depths are all redacted."""
+        best = text
+        changed = False
+        candidate = text
+        for _ in range(max_passes):
+            decoded = decoder(candidate)
+            if decoded == candidate:
+                break
+            masked_decoded = mask_secrets(decoded)
+            if masked_decoded != decoded:
+                changed = True
+                best = masked_decoded
+                candidate = masked_decoded
+            else:
+                candidate = decoded
+        return best, changed
+
+    def _mask_encoded_text(self, text: str, *, plus_as_space: bool = False) -> str:
+        """Mask secrets in raw or percent-encoded text while leaving non-secret encoding intact."""
+        masked_raw = mask_secrets(text)
+        best, changed = self._apply_decoder_mask(masked_raw, unquote)
+        if plus_as_space and "+" in best:
+            plus_masked, plus_changed = self._apply_decoder_mask(best, unquote_plus)
+            if plus_changed:
+                changed = True
+                best = plus_masked
+        return best if changed else masked_raw
+
+    def _mask_error_text(self, text: str, url: str, masked_url: str) -> str:
+        """Sanitize URLs, path/query substrings, and encoded secrets inside exception messages."""
+        if not text:
+            return text
+        if url and url in text:
+            text = text.replace(url, masked_url)
+        text = self._URL_IN_TEXT_RE.sub(lambda m: self._mask_url(m.group(0)), text)
+        text = re.sub(r"/[^\s'\"<>?]*\?[^\s'\"<>]+", lambda m: self._mask_url(m.group(0)), text)
+        text = re.sub(r"[A-Za-z0-9.-]+/[^\s'\"<>?]*\?[^\s'\"<>]+", lambda m: self._mask_url(m.group(0)), text)
+        return self._mask_encoded_text(text)
+
+    def _sanitize_request_exception(
+        self,
+        exc: BaseException,
+        url: str,
+        masked_url: str,
+        seen: Optional[set[int]] = None,
+    ) -> BaseException:
+        """Build a fresh sanitized exception chain without retaining raw request objects or unsanitized text."""
+        seen = set() if seen is None else seen
+        seen.add(id(exc))
+        masked_text = self._mask_error_text(str(exc), url, masked_url)
+        if isinstance(exc, requests.RequestException):
+            try:
+                sanitized: BaseException = type(exc)(masked_text)
+            except Exception:
+                sanitized = requests.RequestException(f"{type(exc).__name__}: {masked_text}")
+        else:
+            msg = masked_text if type(exc) is RuntimeError else f"{type(exc).__name__}: {masked_text}"
+            sanitized = RuntimeError(msg)
+        nested = exc.__cause__ if exc.__cause__ is not None else exc.__context__
+        if nested is not None and id(nested) not in seen:
+            sanitized.__cause__ = self._sanitize_request_exception(nested, url, masked_url, seen)
+        return sanitized
+
+    def _mask_url_netloc(self, netloc: str) -> str:
+        """Mask embedded credentials and registered secrets in URL authority."""
+        if "@" not in netloc:
+            return self._mask_encoded_text(netloc)
+        userinfo, hostport = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            user, _ = userinfo.split(":", 1)
+            masked_userinfo = f"{self._mask_encoded_text(user)}:****"
+        else:
+            masked_userinfo = self._mask_encoded_text(userinfo)
+        return f"{masked_userinfo}@{self._mask_encoded_text(hostport)}"
+
+    def _mask_url_params(self, raw_params: str, *, redaction: str) -> str:
+        """Mask secret-named or secret-valued key=value pairs in URL query or fragment."""
+        if not raw_params:
+            return raw_params
+        tokens = re.split(r"([&;])", raw_params)
+        for idx in range(0, len(tokens), 2):
+            part = tokens[idx]
+            if "=" not in part:
+                tokens[idx] = self._mask_encoded_text(part, plus_as_space=True)
+                continue
+            raw_k, raw_v = part.split("=", 1)
+            masked_k = self._mask_encoded_text(raw_k, plus_as_space=True)
+            decoded_k = self._decode_passes(raw_k, unquote_plus)
+            if is_secret_name(decoded_k):
+                tokens[idx] = f"{masked_k}={redaction}"
+            else:
+                tokens[idx] = f"{masked_k}={self._mask_encoded_text(raw_v, plus_as_space=True)}"
+        return "".join(tokens)
+
+    def _mask_malformed_url(self, url: str) -> str:
+        """Fallback masking for URLs rejected by ``urlsplit``, preserving query and fragment redaction."""
+        base, sep_frag, frag = url.partition("#")
+        pre_query, sep_query, query = base.partition("?")
+        masked_pre = self._mask_encoded_text(pre_query)
+        masked_query = self._mask_url_params(query, redaction="****") if sep_query else ""
+        masked_frag = self._mask_url_params(frag, redaction="***REDACTED***") if sep_frag else ""
+        return mask_secrets(f"{masked_pre}{sep_query}{masked_query}{sep_frag}{masked_frag}")
+
+    def _mask_url(self, url: str) -> str:
+        """Mask sensitive credentials, query parameters, fragments, and percent-encoded secrets while preserving URL structure."""
+        if not url:
+            return url
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return self._mask_malformed_url(url)
+
+        netloc = self._mask_url_netloc(parts.netloc)
+        path = "/".join(self._mask_encoded_text(seg) for seg in parts.path.split("/"))
+        query = self._mask_url_params(parts.query, redaction="****")
+        fragment = self._mask_url_params(parts.fragment, redaction="***REDACTED***")
+        return mask_secrets(urlunsplit((parts.scheme, netloc, path, query, fragment)))
+
+    def _mask_json_value(self, value: Any, name: str = "") -> Any:
+        """Recursively mask secret-named fields (including numeric values) and runtime secrets without mutating inputs."""
+        if isinstance(value, dict):
+            return {key: self._mask_json_value(item, str(key)) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._mask_json_value(item, name) for item in value]
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            if name and not name.endswith("_env") and is_secret_name(name):
+                return "****"
+            text = str(value)
+            masked = mask_secrets(text)
+            return masked if masked != text else value
+        if isinstance(value, str):
+            if is_secret_entry(name, value):
+                return "****"
+            return mask_secret_values(value)
+        return value
+
+    def _mask_request_body(self, body: Any) -> Tuple[Any, int]:
+        """
+        Mask sensitive data in request body with fail-closed behavior.
+        Returns: (masked_body, original_size_bytes)
+        """
+        if body is None:
+            return None, 0
+
+        # Calculate original size using existing HAR serialization convention
+        if isinstance(body, (dict, list)):
+            original_size = len(json.dumps(body).encode("utf-8"))
+            return self._mask_json_value(body), original_size
+
+        # String body: attempt JSON parse
+        if isinstance(body, str):
+            original_size = len(body.encode("utf-8"))
+            try:
+                parsed = json.loads(body)
+                return json.dumps(self._mask_json_value(parsed)), original_size
+            except (json.JSONDecodeError, ValueError):
+                return self._REDACTED_NON_JSON_STR, original_size
+
+        # Other types: fail closed
+        original_size = len(str(body).encode("utf-8"))
+        return "[REDACTED: non-JSON content]", original_size
+
+    def _mask_response_body(self, response_body: Any, content_type: str) -> Any:
+        """
+        Mask sensitive data in response body with fail-closed behavior.
+        Returns: masked response body in the same format as _response_body()
+        """
+        if response_body is None:
+            return None
+
+        # Dict or list: redact recursively
+        if isinstance(response_body, (dict, list)):
+            return self._mask_json_value(response_body)
+
+        # String: check content type
+        if isinstance(response_body, str):
+            content_type_lower = content_type.lower()
+
+            # Non-JSON content types: fail closed with sanitized content type
+            if any(ct in content_type_lower for ct in ["html", "xml", "text/plain"]):
+                size = len(response_body.encode("utf-8"))
+                return f"[REDACTED: {mask_secrets(content_type)} response, {size} bytes]"
+
+            # JSON-like content types: attempt parse and redact
+            if "json" in content_type_lower or not content_type:
+                try:
+                    parsed = json.loads(response_body)
+                    return json.dumps(self._mask_json_value(parsed))
+                except (json.JSONDecodeError, ValueError):
+                    return self._REDACTED_NON_JSON_STR
+
+            return self._REDACTED_NON_JSON_STR
+
+        # Other types: fail closed
+        return "[REDACTED: non-JSON content]"
+
+    def _mask_header_value(self, name: str, value: Any, *, is_response: bool = False) -> Any:
+        """Mask a header or parameter value based on name sensitivity, URL encodings, and runtime secrets."""
+        name_lower = name.lower()
+        if (
+            name_lower in self._SENSITIVE_HEADER_NAMES
+            or (is_response and name_lower == "set-cookie")
+            or is_secret_name(name_lower)
+        ):
+            return "***REDACTED***"
+        if not isinstance(value, str):
+            return value
+        if value.startswith(SENSITIVE_PREFIX):
+            return f"{SENSITIVE_PREFIX}****"
+        if name_lower in self._URL_HEADER_NAMES and "<" not in value:
+            return self._mask_url(value)
+        masked = self._URL_IN_TEXT_RE.sub(lambda m: self._mask_url(m.group(0)), value)
+        return self._mask_encoded_text(masked)
+
+    def _mask_har_name_value_list(self, items: list, is_response: bool = False) -> list:
+        """Mask sensitive values in HAR name-value list structures."""
+        result = []
+        for item in items:
+            name = item.get("name", "")
+            value = item.get("value", "")
+            result.append({"name": name, "value": self._mask_header_value(name, value, is_response=is_response)})
+        return result
+
+    @staticmethod
+    def _header_value(headers: Any, target: str) -> str:
+        """Return the first header value matching ``target`` case-insensitively, or ``""``."""
+        target_lower = target.lower()
+        for k, v in headers.items():
+            if k.lower() == target_lower:
+                return "" if v is None else str(v)
+        return ""
 
     def _write_api_log(self, log_file_path, method, url, headers, body, response):
         """Append one JSON object per call, so no URL or response text can forge another record."""
+        masked_url = self._mask_url(url)
+        masked_headers = {k: self._mask_header_value(k, v) for k, v in headers.items()}
+        masked_body, _ = self._mask_request_body(body)
+
+        response_body = self._response_body(response)
+        response_content_type = self._header_value(response.headers, "Content-Type")
+        masked_response_body = self._mask_response_body(response_body, response_content_type)
+
         record = {
             "timestamp": datetime.now().isoformat(),
             "method": method,
-            "url": url,
-            "headers": headers,
-            "body": body,
+            "url": masked_url,
+            "headers": masked_headers,
+            "body": masked_body,
             "status_code": response.status_code,
-            "response_body": self._response_body(response),
+            "response_body": masked_response_body,
         }
         with open(log_file_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, default=str) + "\n")
@@ -1189,46 +1489,91 @@ class FlowControl:
         response,
     ):
         """Writes API request/response details to a HAR file."""
+        # Parse original URL (not masked) for query string extraction
         parsed_url = urlparse(url)
         query_string = [{"name": k, "value": v} for k, v in parse_qsl(parsed_url.query)]
 
+        # Mask query string based on parameter names and encoded/registered secrets
+        masked_query_string = self._mask_har_name_value_list(query_string)
+        for item in masked_query_string:
+            if not is_secret_name(item["name"].lower()) and isinstance(item["value"], str):
+                item["value"] = self._mask_encoded_text(item["value"], plus_as_space=True)
+
+        # Mask URL (query params + fragments)
+        masked_url = self._mask_url(url)
+
+        # Mask request body and preserve original size
+        masked_body, request_body_size = self._mask_request_body(body)
         post_data = None
-        request_body_size = 0
-        if body:
-            request_body_text = json.dumps(body)
-            request_body_size = len(request_body_text.encode("utf-8"))
-            post_data = {"mimeType": "application/json", "text": request_body_text}
+        if masked_body is not None:
+            # Serialize masked body for HAR
+            if isinstance(masked_body, (dict, list)):
+                post_data = {"mimeType": "application/json", "text": json.dumps(masked_body)}
+            else:
+                # Already a string (either JSON string or redaction notice)
+                post_data = {"mimeType": "application/json", "text": masked_body}
+
+        # Mask request headers
+        request_headers = [{"name": k, "value": v} for k, v in headers.items()]
+        masked_request_headers = self._mask_har_name_value_list(request_headers, is_response=False)
+
+        # Calculate original response sizes before masking
+        original_response_body_size = len(response.content)
+        original_response_content_size = len(response.content)
+
+        # Get and mask response body
+        response_body = self._response_body(response)
+        response_content_type = self._header_value(response.headers, "Content-Type")
+        masked_content_type = mask_secrets(response_content_type) if response_content_type else ""
+        masked_response_body = self._mask_response_body(response_body, response_content_type)
+
+        # Serialize masked response body for HAR
+        if isinstance(masked_response_body, (dict, list)):
+            response_text = json.dumps(masked_response_body)
+        elif isinstance(masked_response_body, str):
+            response_text = masked_response_body
+        else:
+            response_text = str(masked_response_body)
+
+        # Mask response headers (includes Set-Cookie, Location)
+        response_headers = [{"name": k, "value": v} for k, v in response.headers.items()]
+        masked_response_headers = self._mask_har_name_value_list(response_headers, is_response=True)
+
+        # Mask redirectURL from Location header
+        redirect_url = self._header_value(response.headers, "Location")
+        masked_redirect_url = self._mask_url(redirect_url) if redirect_url else ""
+
+        # Mask response reason phrase
+        masked_reason = mask_secrets(str(response.reason)) if response.reason else ""
 
         har_entry = {
             "startedDateTime": start_time.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             "time": time_taken,
             "request": {
                 "method": method,
-                "url": url,
+                "url": masked_url,
                 "httpVersion": "HTTP/1.1",
                 "cookies": [],
-                "headers": [{"name": k, "value": v} for k, v in headers.items()],
-                "queryString": query_string,
+                "headers": masked_request_headers,
+                "queryString": masked_query_string,
                 "postData": post_data,
                 "headersSize": -1,
-                "bodySize": request_body_size,
+                "bodySize": request_body_size,  # Original size preserved
             },
             "response": {
                 "status": response.status_code,
-                "statusText": response.reason,
+                "statusText": masked_reason,
                 "httpVersion": "HTTP/1.1",
                 "cookies": [],
-                "headers": [
-                    {"name": k, "value": v} for k, v in response.headers.items()
-                ],
+                "headers": masked_response_headers,
                 "content": {
-                    "size": len(response.content),
-                    "mimeType": response.headers.get("Content-Type", ""),
-                    "text": response.text,
+                    "size": original_response_content_size,  # Original size preserved
+                    "mimeType": masked_content_type,
+                    "text": response_text,
                 },
-                "redirectURL": response.headers.get("Location", ""),
+                "redirectURL": masked_redirect_url,
                 "headersSize": -1,
-                "bodySize": len(response.content),
+                "bodySize": original_response_body_size,  # Original size preserved
             },
             "cache": {},
             "timings": {
@@ -1292,8 +1637,13 @@ class FlowControl:
         for element_name, path in extract_paths.items():
             self._extract_and_store_single_value(response_data, element_name, path)
 
+        stored_names = (
+            list(self.session.elements.elements.keys())
+            if isinstance(getattr(self.session, "elements", None), ElementData)
+            else []
+        )
         internal_logger.debug(
-            f"Current session elements after extraction: {self.session.elements}"
+            f"Updated session element keys after extraction: {stored_names}"
         )
 
     def _extract_and_store_single_value(self, response_data, element_name: str, path: str):
@@ -1301,10 +1651,11 @@ class FlowControl:
         value = self._extract_from_json(response_data, path)
         if value is not None:
             runner_elements = self._get_or_create_session_elements()
+            register_secret(runner_elements.secrets, element_name, value)
             runner_elements.remove_element(element_name)
             runner_elements.add_element(element_name, value)
             internal_logger.debug(
-                f"Extracted '{element_name}' = '{value}' from response."
+                f"Extracted '{element_name}' = [REDACTED] via path '{path}'."
             )
         else:
             internal_logger.warning(
@@ -1334,7 +1685,7 @@ class FlowControl:
             condition = assertion.get("condition")
             if not path or not condition:
                 internal_logger.warning(
-                    f"Skipping malformed JSONPath assertion: {assertion}"
+                    f"Skipping malformed JSONPath assertion for path '{path}'."
                 )
                 continue
 
@@ -1348,18 +1699,16 @@ class FlowControl:
 
                 matched_value = match[0].value
                 if not expression.check_condition(condition, matched_value):
-                    internal_logger.warning(f"[JSONPATH] JSONPath assertion failed: Path '{path}', Condition '{condition}', Matched value '{matched_value}'.")
-                    raise AssertionError(
-                        f"JSONPath assertion failed: Path '{path}', Condition '{condition}', Matched value '{matched_value}'."
-                    )
+                    internal_logger.warning(f"[JSONPATH] JSONPath assertion failed for path '{path}'.")
+                    raise AssertionError(f"JSONPath assertion failed for path '{path}'.")
                 internal_logger.debug(
-                    f"JSONPath assertion passed: Path '{path}', Condition '{condition}'."
+                    f"JSONPath assertion passed for path '{path}'."
                 )
             except OpticsError:
                 raise
             except Exception as e:
                 raise AssertionError(
-                    f"Error evaluating JSONPath assertion {assertion}: {e}"
+                    f"Error evaluating JSONPath assertion for path '{path}': {plain(e)}"
                 ) from e
 
     def _extract_from_json(self, data: Any, path: str) -> Optional[Any]:
